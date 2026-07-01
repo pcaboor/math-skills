@@ -1,98 +1,188 @@
-This is a project about calculating the following
-===================================================
+# CI/CD, Architecture & Tooling
 
-### Average : 
----
-The sum of the numbers divided by how many numbers are in the list.
+End-to-end overview of how the Travel Management System is structured, built,
+tested, and deployed. For the request-flow diagram see
+[architecture.md](architecture.md); for the security baseline see
+[security.md](security.md).
 
-For example, the mean average of the numbers 2, 3, 4, 7, and 9 (summing to 25) is 5.
+## 1. Application Architecture
 
-### Median : 
----
-The median is the value in the middle of a data set, meaning that 50% of data points have a value smaller or equal to the median and 50% of data points have a value higher or equal to the median.
+Microservices monorepo built on **Java 21 / Spring Boot 3**, fronted by a React
+SPA. Each service owns a bounded operational area and ships as an independent
+Docker image.
 
-#### For an odd data set : 
+```mermaid
+flowchart LR
+  adminUser[Admin Browser] --> dashboard[admin-dashboard nginx]
+  dashboard -->|/api/auth| authService[auth-service]
+  dashboard -->|/api/admin| adminService[admin-service]
+  dashboard -->|/api/travels| travelService[travel-service]
+  authService --> postgres[(PostgreSQL)]
+  adminService --> postgres
+  adminService --> paymentService[payment-service]
+  travelService --> neo4j[(Neo4j)]
+  paymentService --> stripe[Stripe API]
+  paymentService --> paypal[PayPal API]
+```
 
-1. **Sort the data**: Arrange the values of the data set from smallest to largest.
+### Services
 
-2. **Find the central index**: Calculate the central index of your data :
+| Service           | Responsibility                                             | Port | Store      |
+| ----------------- | ---------------------------------------------------------- | ---- | ---------- |
+| `auth-service`    | AuthN/AuthZ boundary; issues HS256 JWTs                     | 8081 | PostgreSQL |
+| `admin-service`   | CRUD for users, payment methods, read-only bookings        | 8082 | PostgreSQL |
+| `travel-service`  | CRUD for travels + Neo4j graph (destinations, activities…) | 8083 | Neo4j      |
+| `payment-service` | Payment provider boundary for Stripe and PayPal            | 8084 | PostgreSQL |
+| `admin-dashboard` | React + Vite SPA served by nginx, talks via `/api/*`        | 80/443 | —        |
 
-    central_index=(n+1)/2, n is the total number of values
+### Frontend
 
-3. **Identify the median**: The median is the value located at the central index.
+React + Vite + TypeScript + Tailwind CSS.
 
-    _For exemple : 1, 3, 5, 11, 12 : (5+1) / 2 = 3. The median is the value located at the central index, so it's 5_
+- **Dev** (`npm run dev`): Vite dev server on `http://localhost:5173`, proxying
+  `/api/auth`, `/api/admin`, `/api/travels` to `localhost:8081/8082/8083`.
+  Override targets with `VITE_AUTH_URL`, `VITE_ADMIN_URL`, `VITE_TRAVEL_URL`.
+- **Prod**: built into an nginx image, exposed on `5173→80` and `5443→443`
+  (self-signed TLS in dev; HTTP redirects 301 to HTTPS).
 
-    The median is the value located at the central index, so it's 5.
+### Data Stores
 
-#### For an even data set:
+- **PostgreSQL 16** — relational admin data: users, payment methods,
+  transactional records.
+- **Neo4j 5 (community)** — graph data: destinations, routes, activities,
+  recommendations.
 
-1. **Sort the data**: Arrange the values of the data set from smallest to largest.
+### Request Tracing
 
-2. **Find the two central indices**: Calculate the central indices of your data set using the following formulas:
+Each request carries an `X-Correlation-Id` (generated if absent, echoed in the
+response). The value is pushed into the logging MDC under `correlationId`,
+enabling related logs to be searched across services.
 
- - central_index_1 = n/2
- - central_index_2 = (n/2) + 1, n is the total number of values.
+## 2. CI/CD Pipeline (Jenkins)
 
-3. **Identify the two central values**:  
-- The two central values are those located at the central indices *central_index_1* and *central_index_2*
+The pipeline lives in the root [`Jenkinsfile`](../Jenkinsfile). It runs inside a
+Maven container (`maven:3.9.9-eclipse-temurin-21`) with the Docker socket
+mounted, so Testcontainers and image builds work (Docker-in-Docker).
 
-4. **Calculate the median**: The median is the average of the two central values.
+```mermaid
+flowchart LR
+  checkout[Checkout] --> tests[Unit Tests]
+  tests --> sonar[SonarQube Analysis]
+  sonar --> images[Build Docker Images]
+  images --> junit[Publish JUnit reports]
+```
 
-_For exemple : 1, 3, 5, 11 : 4/2 = 2 and (4/2) + 1 = 3. (3+5) / 2 = 4. The median is 4_
+| Stage                    | Command                                          | Notes                                                            |
+| ------------------------ | ------------------------------------------------ | ---------------------------------------------------------------- |
+| **Checkout**             | `checkout scm`                                    | —                                                                |
+| **Unit Tests**           | `mvn -B clean test`                               | Persistent `.m2` cache via `maven_repository` volume             |
+| **SonarQube Analysis**   | `mvn -B verify sonar:sonar`                       | Uses `SONAR_HOST_URL` + `SONAR_TOKEN` (Jenkins credentials)      |
+| **Build Docker Images**  | `docker compose … build`                          | Builds the full stack from `infra/docker/docker-compose.yml`     |
 
-### Variance :
----
+- **Post**: always publishes JUnit reports (`**/target/surefire-reports/*.xml`).
+- **Options**: `timestamps()`, `disableConcurrentBuilds()`.
+- **Testcontainers**: `TESTCONTAINERS_RYUK_DISABLED=true` and
+  `TESTCONTAINERS_CHECKS_DISABLE=true` are set for the in-container runs.
 
-#### Simple Definition:
+Jenkins itself is containerized ([`infra/jenkins/Dockerfile`](../infra/jenkins/Dockerfile),
+exposed on `:8080` / `:50000`) with the Docker CLI + Compose plugin. It requires
+two credentials:
 
-Variance is a measure that tells us how spread out the values in a data set are from the average (mean). In other words, it shows whether the values are close to the mean or widely scattered around it.
+- `sonar-host-url` — e.g. `http://sonarqube:9000`
+- `sonar-token` — generated from SonarQube
 
-#### Explanation with an Image:
+## 3. Deployment (Ansible)
 
-Imagine you are throwing darts at a target. If all the darts are very close to the bullseye (the mean), the variance is low. If the darts are spread all over the target, the variance is high.
+Repeatable host provisioning and stack deployment live in
+[`infra/ansible/`](../infra/ansible/README.md).
 
-#### Why It's Useful:
+| Playbook            | Purpose                                                                                 |
+| ------------------- | --------------------------------------------------------------------------------------- |
+| `setup-host.yml`    | Provisions target hosts (Docker, prerequisites)                                         |
+| `deploy.yml`        | rsync project → ensure `.env` → `docker compose pull` + `build` + `up` (idempotent)     |
 
-- **Low variance**: The values are close to the mean, indicating little variation.
-- **High variance**: The values are spread out around the mean, indicating a lot of variability.
+`deploy.yml` uses `community.docker.docker_compose_v2` to pull base images, build
+service images, and bring the stack up with `remove_orphans`.
 
-#### How to Calculate It Simply:
+## 4. Secrets Management (Vault)
 
-1. **Find the mean**: Add up all the values and divide by the total number of values.
-2. **Calculate the deviations**: Subtract the mean from each value (this gives the deviation from the mean).
-3. **Square the deviations**: Multiply each deviation by itself (to make all deviations positive).
-4. **Find the average of the squared deviations**: Add up all the squared deviations and divide by the total number of values.
+**HashiCorp Vault 1.18** (dev mode) holds every service secret.
 
-#### Simple Example:
+- Each Spring service is built with the Maven `vault` profile and reads
+  `secret/data/travelplan/<service>` at boot.
+- The `vault-init` container seeds `secret/travelplan/*` from the `.env`
+  (DB credentials, JWT secret, Stripe/PayPal keys, admin bootstrap) before the
+  services start (`depends_on: vault-init: service_completed_successfully`).
+- Vault UI/API on `http://localhost:8200` (root token from `VAULT_ROOT_TOKEN`).
 
-For the values 2, 4, 4, 6, 8:
+## 5. Observability (Loki + Promtail + Grafana)
 
-1. **Mean**: (2 + 4 + 4 + 6 + 8) / 5 = 4.8
-2. **Deviations**: 2-4.8, 4-4.8, 4-4.8, 6-4.8, 8-4.8 = -2.8, -0.8, -0.8, 1.2, 3.2
-3. **Squared deviations**: (-2.8)^2, (-0.8)^2, (-0.8)^2, (1.2)^2, (3.2)^2 = 7.84, 0.64, 0.64, 1.44, 10.24
-4. **Average of squared deviations**: (7.84 + 0.64 + 0.64 + 1.44 + 10.24) / 5 = 4.16
+Centralized JSON logging with cross-service tracing.
 
-So, the variance is 4.16, which means that the values in this set are, on average, dispersed 4.16 squared units around the mean.
+- **Promtail** tails container logs from `/var/lib/docker/containers`.
+- **Loki 3.3** stores them.
+- **Grafana 11.4** on `http://localhost:5440` (login `admin/admin`) exposes the
+  *TravelPlan logs* dashboard with a `correlationId` filter.
 
-### Standard Deviation:
----
-The standard deviation is a measure of the amount of variation or dispersion in a set of values. It indicates how much the values in a data set tend to deviate from the mean (average) value of the data set.
+## 6. Docker Compose Topology
 
-#### Why It's Useful:
-- **Low standard deviation**: Indicates that the values tend to be close to the mean.
-- **High standard deviation**: Indicates that the values are spread out over a wider range.
+Local provisioning and reproducible infra:
+[`infra/docker/docker-compose.yml`](../infra/docker/docker-compose.yml).
 
-#### How to Calculate Standard Deviation:
+**Network segmentation** (4 bridges):
 
-1. **Find the mean**: Add up all the values and divide by the total number of values.
-2. **Calculate the deviations**: Subtract the mean from each value (this gives the deviation from the mean).
-3. **Square the deviations**: Multiply each deviation by itself (to make all deviations positive).
-4. **Find the average of the squared deviations**: This is known as the variance. Add up all the squared deviations and divide by the total number of values.
-5. **Take the square root**: The standard deviation is the square root of the variance.
+| Network                 | Members                                                    | Notes                          |
+| ----------------------- | ---------------------------------------------------------- | ------------------------------ |
+| `travel-internal`       | Services, PostgreSQL, Neo4j, Vault                          | `internal: true` (no egress)   |
+| `travel-edge`           | Dashboard, PostgreSQL, Neo4j, payment-service, Vault       | External exposure              |
+| `travel-ci`             | Jenkins, SonarQube (+ its DB)                              | CI plane                       |
+| `travel-observability`  | Loki, Promtail, Grafana                                     | Logging plane                  |
 
-_For exemple if we take the previous result "4.16" we just need to square root the result._
+**Resilience**: each microservice runs with `replicas: 2`, an
+`actuator/health` healthcheck, and starts only after `postgres`/`neo4j` are
+healthy and `vault-init` has completed.
 
-Square root of 4 is 2
+### Local Endpoints
 
-So, the standard deviation is 2, indicating that the values are, on average, 2 units away from the mean
+| URL                       | Component                          |
+| ------------------------- | ---------------------------------- |
+| `https://localhost:5443`  | Admin dashboard (TLS)              |
+| `http://localhost:5173`   | Admin dashboard (301 → HTTPS)      |
+| `http://localhost:5440`   | Grafana (`admin/admin`)            |
+| `http://localhost:8200`   | Vault UI / API                     |
+| `http://localhost:9000`   | SonarQube                          |
+| `http://localhost:8080`   | Jenkins                            |
+| `http://localhost:7474`   | Neo4j Browser                      |
+
+## 7. Tooling Summary
+
+| Domain          | Tools                                                             |
+| --------------- | ---------------------------------------------------------------- |
+| Backend         | Java 21, Spring Boot 3, Maven (`vault` profile)                  |
+| Frontend        | React, Vite, TypeScript, Tailwind CSS, nginx                    |
+| Databases       | PostgreSQL 16, Neo4j 5 (community)                              |
+| Secrets         | HashiCorp Vault 1.18 (dev mode)                                 |
+| Observability   | Loki 3.3, Promtail, Grafana 11.4                               |
+| CI/CD           | Jenkins, SonarQube 10 (community)                              |
+| Provisioning    | Docker Compose (local), Ansible (remote hosts)                 |
+| Payments        | Stripe, PayPal (sandbox)                                        |
+
+## 8. Git Workflow
+
+- `main` — stable branch.
+- `develop` — integrates validated work.
+- `feat/...` — feature branches.
+- Commits signed with `git commit -S`; PRs reviewed before merging into
+  `develop`, then promoted to `main` when stable.
+
+## 9. Dev-only Defaults to Harden
+
+The stack is calibrated for local development. Before any real exposure:
+
+- Vault runs in **dev mode** with a static root token — switch to a sealed,
+  persistent Vault.
+- Default passwords (`change_me_*`, Grafana `admin/admin`, admin bootstrap
+  `ChangeMe123!`) must be rotated.
+- TLS certificates are self-signed — replace with real certs.
+
+See [security.md](security.md) for the full baseline.
